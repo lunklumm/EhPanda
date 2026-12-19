@@ -377,8 +377,6 @@ struct ImageContainer: View {
 // (DataCache → cookied URLSession), routing animated bytes to SDWebImage and
 // still bytes to UIImage so the engine decides by content, not URL extension.
 private struct ByteRoutedReaderImage<Placeholder: View>: View {
-    private static var progressUnitCount: Int64 { 10_000 }
-
     let url: URL?
     let slot: PageSlot
     let isActive: Bool
@@ -389,7 +387,6 @@ private struct ByteRoutedReaderImage<Placeholder: View>: View {
 
     @Dependency(\.imageClient) private var imageClient
     @State private var loaded: LoadedReaderImage?
-    @State private var progress: Progress?
 
     var body: some View {
         // D-02 exception candidate: `.task(id:)` is used here for its *cancellation*, not merely to
@@ -417,7 +414,7 @@ private struct ByteRoutedReaderImage<Placeholder: View>: View {
                 loadedImage(loaded.representation).scaledToFit()
             }
         } else {
-            placeholder(progress)
+            placeholder(nil)
         }
     }
 
@@ -434,14 +431,8 @@ private struct ByteRoutedReaderImage<Placeholder: View>: View {
 
     @MainActor private func load() async {
         loaded = nil
-        progress = nil
         guard let url else { return }
-        let downloadProgress = Progress(totalUnitCount: Self.progressUnitCount)
-        progress = downloadProgress
-        let asset = await imageClient.fetchReaderImageAsset(url: url) { fraction in
-            downloadProgress.completedUnitCount = Int64(fraction * Double(Self.progressUnitCount))
-        }
-        progress = nil
+        let asset = await imageClient.fetchReaderImageAsset(url: url)
         // A cancelled `.task(id:)` (scrolled off screen, URL changed) surfaces as a
         // nil asset; it is not a load failure, so report neither success nor failure.
         guard !Task.isCancelled else { return }

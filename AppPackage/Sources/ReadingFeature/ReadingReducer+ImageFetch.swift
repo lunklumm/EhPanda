@@ -60,6 +60,11 @@ extension ReadingReducer {
                 }
                 if state.mpvKey != nil {
                     return .send(.fetchMPVImageURL(index: page, isRefresh: false))
+                } else if let thumbnailURL = state.thumbnailURLs[page] {
+                    // The page list's thumbnails already resolved this page's /s/ URL, so only
+                    // that one image page has to be fetched. This is what keeps the reader from
+                    // refetching the whole batch's thumbnail list for a single page.
+                    return .send(.fetchNormalImageURLs(index: page, thumbnailURLs: [page: thumbnailURL]))
                 } else {
                     return .send(.fetchThumbnailURLs(page))
                 }
@@ -171,7 +176,31 @@ extension ReadingReducer {
                         return .send(.fetchMPVKeys(index: page, url: url))
                     } else {
                         state.updateThumbnailURLs(thumbnailURLs)
-                        return .send(.fetchNormalImageURLs(index: page, thumbnailURLs: thumbnailURLs))
+                        // Resolving every page in the batch at once made the reader wait for the
+                        // slowest of up to 40 /s/ pages before the current page could load. Mark
+                        // the batch idle, resolve the page that asked now, and let the prefetch
+                        // window resolve its neighbours on demand. Each completion lands on its
+                        // own page instead of waiting for the whole batch.
+                        batchRange.forEach { batchPage in
+                            guard state.imageURLLoadingStates[batchPage] == .loading else { return }
+                            if thumbnailURLs[batchPage] != nil {
+                                state.imageURLLoadingStates[batchPage] = .idle
+                            } else if batchPage <= state.gallery.pageCount {
+                                state.imageURLLoadingStates[batchPage] = .failed(.notFound)
+                            } else {
+                                state.imageURLLoadingStates[batchPage] = .idle
+                            }
+                        }
+                        var effects = [Effect<Action>]()
+                        if state.imageURLLoadingStates[page] == .idle {
+                            effects.append(.send(.fetchImageURLs(page)))
+                        }
+                        effects.append(
+                            .send(.prefetchImages(
+                                fromIndex: page, prefetchLimit: state.setting.prefetchLimit
+                            ))
+                        )
+                        return .merge(effects)
                     }
                 case .failure(let error):
                     batchRange.forEach {
@@ -185,6 +214,8 @@ extension ReadingReducer {
                     state.imageURLLoadingStates[page] = .idle
                     return .none
                 }
+                guard state.imageURLLoadingStates[page] != .loading else { return .none }
+                state.imageURLLoadingStates[page] = .loading
                 return .run { send in
                     let result = await Result.Swift::init { () async throws(AppError) in
                         try await GalleryNormalImageURLsRequest(
@@ -197,24 +228,20 @@ extension ReadingReducer {
                 .cancellable(id: ReadingCancelID.fetchNormalImageURLs)
 
             case .fetchNormalImageURLsDone(let page, let result):
-                let batchRange = state.previewConfig.batchRange(index: page)
                 switch result {
                 case .success(let (imageURLs, originalImageURLs)):
                     guard !imageURLs.isEmpty else {
-                        batchRange.forEach {
-                            state.imageURLLoadingStates[$0] = .failed(.notFound)
-                        }
+                        state.imageURLLoadingStates[page] = .failed(.notFound)
                         return .none
                     }
-                    batchRange.forEach {
-                        state.imageURLLoadingStates[$0] = .idle
+                    state.imageURLLoadingStates[page] = .idle
+                    for resolvedPage in imageURLs.keys {
+                        state.imageURLLoadingStates[resolvedPage] = .idle
                     }
                     state.updateImageURLs(imageURLs, originalImageURLs: originalImageURLs)
                     return .none
                 case .failure(let error):
-                    batchRange.forEach {
-                        state.imageURLLoadingStates[$0] = .failed(error)
-                    }
+                    state.imageURLLoadingStates[page] = .failed(error)
                 }
                 return .none
 

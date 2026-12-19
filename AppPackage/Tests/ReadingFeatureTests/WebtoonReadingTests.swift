@@ -340,7 +340,7 @@ struct WebtoonReadingTests {
         }
 
         await store.send(.fetchNormalImageURLsDone(index: 49, result: .success((imageURLs, [:])))) {
-            for page in batch {
+            for page in heights.keys {
                 $0.imageURLLoadingStates[page] = .idle
             }
             $0.imageURLs = imageURLs

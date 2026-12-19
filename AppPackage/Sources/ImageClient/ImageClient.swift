@@ -3,6 +3,7 @@ import AppModels
 public import AppTools
 import ComposableArchitecture
 public import Dependencies
+import ImageIO
 public import Photos
 public import SwiftUI
 
@@ -32,12 +33,17 @@ extension ImageClient {
         return .init(
             prefetchImages: { urls in
                 Task {
+                    // Every reader cell's appearance asks for its own overlapping window, so the
+                    // same page can be prefetched several times before the first request lands.
+                    // Claiming the cache keys once turns those calls into one transfer; a later
+                    // prefetch after completion is a cache hit instead of another download.
+                    let claimed = await ReaderImagePrefetchCoordinator.shared.claim(urls)
                     await withTaskGroup(of: Void.self) { group in
-                        for url in urls {
+                        for entry in claimed {
                             group.addTask {
                                 do {
                                     _ = try await ImageClient.readerImageData(
-                                        url: url, dataCache: dataCache, urlSession: .shared
+                                        url: entry.url, dataCache: dataCache, urlSession: .shared
                                     )
                                 } catch {
                                     // Prefetch failures are intentionally ignored: the foreground load retries.
@@ -45,6 +51,7 @@ extension ImageClient {
                             }
                         }
                     }
+                    await ReaderImagePrefetchCoordinator.shared.release(claimed.map(\.key))
                 }
             },
             saveImageDataToPhotoLibrary: { data in
@@ -129,9 +136,12 @@ extension ImageClient {
         if let placeholder = ImagePlaceholderFingerprint.match(data) {
             throw placeholder.error
         }
-        // Only cache decodable image bytes so a 200 carrying an HTML/error body
-        // (e.g. an unexpected notice page) can't poison the key until expiry.
-        guard data.decodedImage != nil else {
+        // Only cache image sources so a 200 carrying an HTML/error body (e.g. an
+        // unexpected notice page) can't poison the key until expiry. Header-level
+        // validation avoids constructing a second UIImage/SDAnimatedImage here;
+        // the display path still builds the image it draws. Animations ImageIO
+        // does not enumerate (for example animated WebP) keep the decoder fallback.
+        guard isDecodableImageData(data) || data.decodedImage != nil else {
             throw AppError.parseFailed
         }
         // Store under the primary key only. Reads check the stable alias first and
@@ -147,35 +157,19 @@ extension ImageClient {
         return data
     }
 
-    // Streams the body via `bytes(for:)` to drive per-image progress when a
-    // handler is supplied; otherwise the single-shot `data(for:)` keeps the
-    // progress-less prefetch path fast.
+    // Buffers through `data(for:)` for every caller. The previous progress path
+    // iterated `URLSession.AsyncBytes` one byte at a time, which suspended the
+    // task once per byte and made multi-megabyte pages CPU-bound. The reader
+    // shows an indeterminate indicator instead of paying that cost.
     private static func downloadReaderData(
         url: URL,
         urlSession: URLSession,
         onProgress: (@MainActor @Sendable (Double) -> Void)?
     ) async throws -> Data {
-        guard let onProgress else {
-            let (data, response) = try await urlSession.data(for: URLRequest(url: url))
-            try validateReaderResponse(response)
-            return data
-        }
-        let (bytes, response) = try await urlSession.bytes(for: URLRequest(url: url))
+        let (data, response) = try await urlSession.data(for: URLRequest(url: url))
         try validateReaderResponse(response)
-        let expectedLength = response.expectedContentLength
-        var data = Data()
-        if expectedLength > 0 {
-            data.reserveCapacity(Int(expectedLength))
-        }
-        var lastReportedFraction = 0.0
-        for try await byte in bytes {
-            data.append(byte)
-            guard expectedLength > 0 else { continue }
-            let fraction = min(Double(data.count) / Double(expectedLength), 1)
-            if fraction - lastReportedFraction >= 0.01 {
-                lastReportedFraction = fraction
-                await onProgress(fraction)
-            }
+        if let onProgress {
+            await onProgress(1)
         }
         return data
     }
@@ -184,6 +178,36 @@ extension ImageClient {
         guard let httpResponse = response as? HTTPURLResponse,
               (200..<300).contains(httpResponse.statusCode) else {
             throw AppError.networkingFailed
+        }
+    }
+
+    private static func isDecodableImageData(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        return CGImageSourceGetCount(source) > 0
+    }
+}
+
+/// Serializes prefetch admission by the reader image cache key, so overlapping prefetch windows
+/// cannot start duplicate transfers for a page that is already in flight.
+private actor ReaderImagePrefetchCoordinator {
+    static let shared = ReaderImagePrefetchCoordinator()
+
+    private var inFlight = Set<String>()
+
+    func claim(_ urls: [URL]) -> [(url: URL, key: String)] {
+        var accepted = [(url: URL, key: String)]()
+        for url in urls {
+            let key = url.imageCacheKeys.first ?? url.absoluteString
+            if inFlight.insert(key).inserted {
+                accepted.append((url: url, key: key))
+            }
+        }
+        return accepted
+    }
+
+    func release(_ keys: [String]) {
+        for key in keys {
+            inFlight.remove(key)
         }
     }
 }
