@@ -3,6 +3,8 @@ name: Build unsigned IPA
 # Manual only: fork owners can build a patched source tree and hand the unsigned IPA to a
 # signing tool. No signing identity, team or repository secret is involved.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
