@@ -412,6 +412,7 @@ public struct ReadingView: View {
             backgroundColor: backgroundColor,
             config: imageStackConfig,
             imageURLs: store.displayImageURLs,
+            pageURLs: store.state.thumbnailURLs,
             originalImageURLs: store.displayOriginalImageURLs,
             pageSizes: store.pageSizes,
             loadingStates: store.imageURLLoadingStates,

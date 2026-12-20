@@ -24,3 +24,7 @@ AppPackage/.swiftpm/xcode/package.xcworkspace/xcuserdata
 
 # Python
 __pycache__
+
+/rust/target/
+/AppPackage/RustCore/
+

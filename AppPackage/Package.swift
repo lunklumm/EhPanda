@@ -213,6 +213,7 @@ extension PackageDescription.Target {
         dependencies: [Module.Dependency] = .init(),
         resources: [Resource]? = nil,
         swiftSettings: [PackageDescription.SwiftSetting]? = sharedSwiftSettings,
+        linkerSettings: [PackageDescription.LinkSetting]? = nil,
         plugins: [PackageDescription.Target.PluginUsage] = swiftLintPlugins
     ) -> PackageDescription.Target {
         target(
@@ -220,6 +221,7 @@ extension PackageDescription.Target {
             dependencies: dependencies.map(\.targetDependency),
             resources: resources?.map(\.value),
             swiftSettings: swiftSettings,
+            linkerSettings: linkerSettings,
             plugins: plugins
         )
     }
@@ -268,6 +270,10 @@ extension PackageDescription.Target {
 
 // MARK: Target
 let targets: [PackageDescription.Target] = [
+    .binaryTarget(
+        name: "EhPandaCore",
+        path: "RustCore/EhPandaCore.xcframework"
+    ),
     .target(
         module: .appFeature,
         dependencies: [
@@ -884,7 +890,13 @@ let targets: [PackageDescription.Target] = [
             .module(.appModels),
             .module(.animatedImageFeature),
             .module(.appTools),
+            .literal("EhPandaCore"),
             .targetDependency(.composableArchitecture)
+        ],
+        linkerSettings: [
+            .linkedFramework("Security"),
+            .linkedFramework("SystemConfiguration"),
+            .linkedFramework("CoreFoundation")
         ]
     ),
     .target(

@@ -3,6 +3,7 @@ import AppModels
 public import AppTools
 import ComposableArchitecture
 public import Dependencies
+import EhPandaCore
 import ImageIO
 public import Photos
 public import SwiftUI
@@ -90,11 +91,13 @@ extension ImageClient {
 
     public func fetchReaderImageAsset(
         url: URL,
+        pageURL: URL? = nil,
         onProgress: (@MainActor @Sendable (Double) -> Void)? = nil
     ) async -> ImageAsset? {
         do {
             let data = try await Self.readerImageData(
-                url: url, dataCache: dataCache, urlSession: urlSession, onProgress: onProgress
+                url: url, dataCache: dataCache, urlSession: urlSession,
+                pageURL: pageURL, onProgress: onProgress
             )
             guard let image = data.decodedImage else { return nil }
             return .init(image: image, data: data)
@@ -108,6 +111,7 @@ extension ImageClient {
         url: URL,
         dataCache: DataCache,
         urlSession: URLSession,
+        pageURL: URL? = nil,
         onProgress: (@MainActor @Sendable (Double) -> Void)? = nil
     ) async throws -> Data {
         if url.isFileURL {
@@ -128,7 +132,7 @@ extension ImageClient {
             }
         }
         let data = try await downloadReaderData(
-            url: url, urlSession: urlSession, onProgress: onProgress
+            url: url, urlSession: urlSession, pageURL: pageURL, onProgress: onProgress
         )
         // E-H serves limit/login placeholders as valid 200 images; reject them as the
         // errors they are (matching the download pipeline) so they're never cached,
@@ -164,10 +168,18 @@ extension ImageClient {
     private static func downloadReaderData(
         url: URL,
         urlSession: URLSession,
+        pageURL: URL?,
         onProgress: (@MainActor @Sendable (Double) -> Void)?
     ) async throws -> Data {
-        let (data, response) = try await urlSession.data(for: URLRequest(url: url))
-        try validateReaderResponse(response)
+        let data: Data
+        if urlSession === URLSession.shared {
+            data = try await RustReaderImageDownloader.download(imageURL: url, pageURL: pageURL)
+        } else {
+            // Test/stub sessions keep the recorded URLSession path.
+            let (responseData, response) = try await urlSession.data(for: URLRequest(url: url))
+            try validateReaderResponse(response)
+            data = responseData
+        }
         if let onProgress {
             await onProgress(1)
         }
@@ -184,6 +196,97 @@ extension ImageClient {
     private static func isDecodableImageData(_ data: Data) -> Bool {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
         return CGImageSourceGetCount(source) > 0
+    }
+}
+
+/// Bridges the reader's image download to the Rust image pipeline (retry,
+/// cookie/UA/Referer headers, header/tail validation, expired-URL refresh).
+private enum RustReaderImageDownloader {
+    private struct Reply: Decodable {
+        let ok: Bool
+        let path: String?
+        let errorCode: String?
+    }
+
+    static func download(imageURL: URL, pageURL: URL?) async throws -> Data {
+        let outcome = await Task.detached(priority: .userInitiated) {
+            Self.fetch(imageURL: imageURL, pageURL: pageURL)
+        }.value
+        switch outcome {
+        case .success(let data):
+            return data
+        case .failure(let error):
+            throw error
+        }
+    }
+
+    private static func fetch(imageURL: URL, pageURL: URL?) -> Result<Data, AppError> {
+        let pointer = callFetch(
+            cookie: cookieHeader(),
+            imageURL: imageURL.absoluteString,
+            pageURL: pageURL?.absoluteString ?? ""
+        )
+        guard let pointer else { return .failure(.webImageFailed) }
+        let text = String(cString: pointer)
+        ehpanda_free_string(pointer)
+        guard let data = text.data(using: .utf8),
+              let reply = try? JSONDecoder().decode(Reply.self, from: data) else {
+            return .failure(.parseFailed)
+        }
+        guard reply.ok, let path = reply.path,
+              let fileData = FileManager.default.contents(atPath: path) else {
+            return .failure(mapError(reply.errorCode))
+        }
+        return .success(fileData)
+    }
+
+    private static func callFetch(
+        cookie: String, imageURL: String, pageURL: String
+    ) -> UnsafeMutablePointer<CChar>? {
+        cookie.withCString { cookiePointer in
+            imageURL.withCString { imagePointer in
+                pageURL.withCString { pagePointer in
+                    ehpanda_fetch_image(cookiePointer, imagePointer, pagePointer)
+                }
+            }
+        }
+    }
+
+    private static func cookieHeader() -> String {
+        let storage = HTTPCookieStorage.shared
+        let urls = [
+            "https://e-hentai.org/",
+            "https://exhentai.org/",
+            "https://forums.e-hentai.org/index.php",
+            "https://s.exhentai.org/"
+        ]
+        var merged: [String: String] = [:]
+        for string in urls {
+            guard let url = URL(string: string),
+                  let cookies = storage.cookies(for: url) else { continue }
+            for cookie in cookies where !cookie.value.isEmpty {
+                merged[cookie.name] = cookie.value
+            }
+        }
+        return merged
+            .map { "\($0.key)=\($0.value)" }
+            .sorted()
+            .joined(separator: "; ")
+    }
+
+    private static func mapError(_ code: String?) -> AppError {
+        switch code {
+        case "auth_required":
+            return .loginRequired
+        case "not_found":
+            return .notFound
+        case "parse_failed", "invalid_image", "image_truncated", "image_decode_failed":
+            return .parseFailed
+        case "rate_limited", "network_timeout", "network", "http_status":
+            return .networkingFailed
+        default:
+            return .webImageFailed
+        }
     }
 }
 

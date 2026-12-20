@@ -50,6 +50,7 @@ struct HorizontalImageStack: View {
     private let backgroundColor: Color
     private let config: ImageStackConfig
     private let imageURLs: [Int: URL]
+    private let pageURLs: [Int: URL]
     private let originalImageURLs: [Int: URL]
     private let pageSizes: [Int: KnownPageSize]
     private let loadingStates: [Int: LoadingState]
@@ -69,7 +70,8 @@ struct HorizontalImageStack: View {
 
     init(
         index: Int, slot: PageSlot, isActive: Bool, backgroundColor: Color,
-        config: ImageStackConfig, imageURLs: [Int: URL], originalImageURLs: [Int: URL],
+        config: ImageStackConfig, imageURLs: [Int: URL], pageURLs: [Int: URL],
+        originalImageURLs: [Int: URL],
         pageSizes: [Int: KnownPageSize], loadingStates: [Int: LoadingState], enablesLiveText: Bool,
         liveTextGroups: [Int: [LiveTextGroup]], focusedLiveTextGroup: LiveTextGroup?,
         liveTextTapAction: @escaping (LiveTextGroup) -> Void,
@@ -85,6 +87,7 @@ struct HorizontalImageStack: View {
         self.backgroundColor = backgroundColor
         self.config = config
         self.imageURLs = imageURLs
+        self.pageURLs = pageURLs
         self.originalImageURLs = originalImageURLs
         self.pageSizes = pageSizes
         self.loadingStates = loadingStates
@@ -118,6 +121,7 @@ struct HorizontalImageStack: View {
         ImageContainer(
             index: page,
             imageURL: imageURLs[page],
+            pageURL: pageURLs[page],
             pageSize: pageSizes[page]?.pixelSize,
             loadingState: loadingStates[page] ?? .idle,
             slot: slot,
@@ -241,6 +245,7 @@ struct PageActions: View {
 struct ImageContainer: View {
     private let index: Int
     private let imageURL: URL?
+    private let pageURL: URL?
     private let pageSize: PagePixelSize?
     private let loadingState: LoadingState
     private let slot: PageSlot
@@ -257,7 +262,7 @@ struct ImageContainer: View {
 
     /// - Parameter pageSize: The page's size in pixels as far as the reader knows it, `nil` when it knows none.
     init(
-        index: Int, imageURL: URL?,
+        index: Int, imageURL: URL?, pageURL: URL?,
         pageSize: PagePixelSize?,
         loadingState: LoadingState,
         slot: PageSlot,
@@ -274,6 +279,7 @@ struct ImageContainer: View {
     ) {
         self.index = index
         self.imageURL = imageURL
+        self.pageURL = pageURL
         self.pageSize = pageSize
         self.loadingState = loadingState
         self.slot = slot
@@ -316,6 +322,7 @@ struct ImageContainer: View {
     @ContentBuilder private func image(url: URL?) -> some View {
         ByteRoutedReaderImage(
             url: url,
+            pageURL: pageURL,
             slot: slot,
             isActive: isActive,
             placeholder: { progress in placeholder(progress) },
@@ -378,6 +385,7 @@ struct ImageContainer: View {
 // still bytes to UIImage so the engine decides by content, not URL extension.
 private struct ByteRoutedReaderImage<Placeholder: View>: View {
     let url: URL?
+    let pageURL: URL?
     let slot: PageSlot
     let isActive: Bool
     @ContentBuilder let placeholder: (Progress?) -> Placeholder
@@ -432,7 +440,7 @@ private struct ByteRoutedReaderImage<Placeholder: View>: View {
     @MainActor private func load() async {
         loaded = nil
         guard let url else { return }
-        let asset = await imageClient.fetchReaderImageAsset(url: url)
+            let asset = await imageClient.fetchReaderImageAsset(url: url, pageURL: pageURL)
         // A cancelled `.task(id:)` (scrolled off screen, URL changed) surfaces as a
         // nil asset; it is not a load failure, so report neither success nor failure.
         guard !Task.isCancelled else { return }
